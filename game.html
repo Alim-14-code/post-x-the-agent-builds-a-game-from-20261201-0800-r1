@@ -1,0 +1,427 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Rocket Dodger — One Button. One Rocket. Dodge Everything.</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { width: 100%; height: 100%; overflow: hidden; background: #0b0033; }
+  body { font-family: 'Arial Black', Arial, sans-serif; touch-action: none; user-select: none; }
+  #game { display: block; width: 100vw; height: 100vh; }
+  #hud {
+    position: fixed; top: 0; left: 0; right: 0; text-align: center; pointer-events: none;
+    padding-top: max(18px, env(safe-area-inset-top));
+  }
+  #score {
+    font-size: clamp(56px, 14vw, 110px); line-height: 1; color: #fff;
+    text-shadow: 0 4px 0 #ff2e88, 0 8px 24px rgba(0,0,0,.55); letter-spacing: 2px;
+  }
+  #scoreLabel {
+    font-size: clamp(15px, 3.4vw, 24px); color: #ffe600; letter-spacing: 6px;
+    text-shadow: 0 2px 0 rgba(0,0,0,.5);
+  }
+  #best {
+    font-size: clamp(14px, 3vw, 20px); color: #7df9ff; letter-spacing: 2px;
+    text-shadow: 0 2px 0 rgba(0,0,0,.5); margin-top: 4px;
+  }
+  .overlay {
+    position: fixed; inset: 0; display: flex; flex-direction: column; align-items: center;
+    justify-content: center; text-align: center; pointer-events: none; padding: 24px;
+  }
+  .overlay h1 {
+    font-size: clamp(44px, 11vw, 96px); line-height: .95; color: #fff;
+    text-shadow: 0 5px 0 #ff2e88, 0 10px 30px rgba(0,0,0,.6);
+  }
+  .overlay h1 .alt { color: #ffe600; text-shadow: 0 5px 0 #00c2ff, 0 10px 30px rgba(0,0,0,.6); }
+  .overlay p { margin-top: 18px; font-size: clamp(17px, 4.2vw, 28px); color: #fff; text-shadow: 0 2px 8px rgba(0,0,0,.7); }
+  .overlay p b { color: #ffe600; }
+  #bigBtn {
+    pointer-events: auto; margin-top: 34px; cursor: pointer; border: none;
+    font-family: inherit; font-size: clamp(24px, 6vw, 40px); color: #1a0033;
+    background: linear-gradient(180deg, #ffe600, #ffb800);
+    padding: 20px 44px; border-radius: 999px;
+    box-shadow: 0 8px 0 #e07b00, 0 14px 30px rgba(0,0,0,.5);
+    animation: pulse 1s infinite;
+  }
+  #bigBtn:active { transform: translateY(6px); box-shadow: 0 2px 0 #e07b00, 0 6px 16px rgba(0,0,0,.5); }
+  @keyframes pulse { 0%,100% { transform: scale(1); } 50% { transform: scale(1.06); } }
+  #hint {
+    position: fixed; bottom: max(20px, env(safe-area-inset-bottom)); left: 0; right: 0;
+    text-align: center; color: #fff; font-size: clamp(15px, 3.6vw, 22px);
+    letter-spacing: 2px; text-shadow: 0 2px 8px rgba(0,0,0,.8); pointer-events: none;
+  }
+  .hidden { display: none !important; }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+
+<div id="hud" class="hidden">
+  <div id="scoreLabel">SCORE</div>
+  <div id="score">0</div>
+  <div id="best">BEST 0</div>
+</div>
+
+<div id="startScreen" class="overlay">
+  <h1>🚀 ROCKET<br><span class="alt">DODGER</span></h1>
+  <p>One button. One rocket.<br><b>Dodge every asteroid.</b></p>
+  <button id="bigBtn">▶ TAP TO PLAY</button>
+</div>
+
+<div id="overScreen" class="overlay hidden">
+  <h1>💥 GAME<br><span class="alt">OVER</span></h1>
+  <p>You dodged <b id="finalScore">0</b> asteroids!</p>
+  <button id="bigBtn2">↻ TAP TO RESTART</button>
+</div>
+
+<div id="hint" class="hidden">👆 TAP ANYWHERE &nbsp;·&nbsp; ⌨️ SPACE TO JUMP</div>
+
+<script>
+(function () {
+  'use strict';
+  var canvas = document.getElementById('game');
+  var ctx = canvas.getContext('2d');
+  var W = 0, H = 0, groundY = 0, DPR = Math.min(window.devicePixelRatio || 1, 2);
+  var hud = document.getElementById('hud');
+  var scoreEl = document.getElementById('score');
+  var bestEl = document.getElementById('best');
+  var startScreen = document.getElementById('startScreen');
+  var overScreen = document.getElementById('overScreen');
+  var finalScoreEl = document.getElementById('finalScore');
+  var hint = document.getElementById('hint');
+
+  function resize() {
+    W = window.innerWidth; H = window.innerHeight;
+    canvas.width = W * DPR; canvas.height = H * DPR;
+    canvas.style.width = W + 'px'; canvas.style.height = H + 'px';
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+    groundY = H - Math.max(90, H * 0.12);
+    rocket.x = W * 0.5;
+    rocket.baseY = groundY - 46;
+    if (!playing) { rocket.y = rocket.baseY; }
+    initStars();
+    renderBackground();
+  }
+
+  // ---------- game state ----------
+  var state = 'menu'; // menu | playing | over
+  var playing = false;
+  var score = 0, best = 0, frame = 0, speed = 1;
+  var asteroids = [], stars = [], particles = [], clouds = [];
+  var shake = 0;
+  var bgCanvas = null; // pre-rendered static sky (perf: one drawImage per frame)
+
+  function renderBackground() {
+    bgCanvas = document.createElement('canvas');
+    bgCanvas.width = W * DPR; bgCanvas.height = H * DPR;
+    var b = bgCanvas.getContext('2d');
+    b.setTransform(DPR, 0, 0, DPR, 0, 0);
+    var g = b.createLinearGradient(0, 0, 0, H);
+    g.addColorStop(0, '#16004d');
+    g.addColorStop(0.45, '#5b0a8a');
+    g.addColorStop(0.75, '#ff2e88');
+    g.addColorStop(1, '#ff7a18');
+    b.fillStyle = g;
+    b.fillRect(0, 0, W, H);
+    for (var i = 0; i < stars.length; i++) {
+      var s = stars[i];
+      b.globalAlpha = 0.35 + 0.65 * s.a0;
+      b.fillStyle = '#ffffff';
+      b.beginPath(); b.arc(s.x, s.y, s.r, 0, Math.PI * 2); b.fill();
+    }
+    b.globalAlpha = 1;
+    // distant planet
+    b.fillStyle = '#ff9d00';
+    b.beginPath(); b.arc(W * 0.82, H * 0.16, 34, 0, Math.PI * 2); b.fill();
+    b.strokeStyle = 'rgba(255,255,255,0.7)'; b.lineWidth = 4;
+    b.beginPath(); b.ellipse(W * 0.82, H * 0.16, 58, 14, -0.4, 0, Math.PI * 2); b.stroke();
+    // ground
+    var gg = b.createLinearGradient(0, groundY, 0, H);
+    gg.addColorStop(0, '#3b1d5e'); gg.addColorStop(1, '#1c0a33');
+    b.fillStyle = gg;
+    b.fillRect(0, groundY, W, H - groundY);
+    b.fillStyle = '#ffe600';
+    b.fillRect(0, groundY, W, 5);
+  }
+
+  var rocket = {
+    x: 0, y: 0, baseY: 0, vy: 0, w: 56, h: 84,
+    jumping: false, tilt: 0, flame: 0
+  };
+
+  function rand(a, b) { return a + Math.random() * (b - a); }
+
+  function initStars() {
+    stars = [];
+    for (var i = 0; i < 90; i++) {
+      stars.push({ x: rand(0, W), y: rand(0, H * 0.7), r: rand(0.6, 2.4), tw: rand(0, Math.PI * 2), sp: rand(0.5, 2), a0: rand(0.3, 1) });
+    }
+    clouds = [];
+    for (var c = 0; c < 5; c++) {
+      clouds.push({ x: rand(0, W), y: rand(H * 0.1, H * 0.55), s: rand(0.6, 1.4), v: rand(0.2, 0.6) });
+    }
+  }
+
+  function makeAsteroidSprite(r, seed) {
+    var pad = 6, size = Math.ceil((r + pad) * 2);
+    var cv = document.createElement('canvas');
+    cv.width = size * DPR; cv.height = size * DPR;
+    var c = cv.getContext('2d');
+    c.setTransform(DPR, 0, 0, DPR, 0, 0);
+    c.translate(size / 2, size / 2);
+    var g = c.createRadialGradient(-r * 0.3, -r * 0.3, r * 0.1, 0, 0, r);
+    g.addColorStop(0, '#9a8fa8'); g.addColorStop(0.6, '#6b5d7d'); g.addColorStop(1, '#453a55');
+    c.fillStyle = g;
+    c.beginPath();
+    for (var i = 0; i <= 10; i++) {
+      var ang = (i / 10) * Math.PI * 2;
+      var rr = r * (1 + 0.12 * Math.sin(ang * 3 + seed));
+      var px = Math.cos(ang) * rr, py = Math.sin(ang) * rr;
+      if (i === 0) c.moveTo(px, py); else c.lineTo(px, py);
+    }
+    c.closePath(); c.fill();
+    c.strokeStyle = 'rgba(0,0,0,0.25)'; c.lineWidth = 2; c.stroke();
+    c.fillStyle = 'rgba(0,0,0,0.28)';
+    var craters = [
+      { dx: rand(-0.4, 0.4), dy: rand(-0.4, 0.4), cr: rand(0.18, 0.3) },
+      { dx: rand(-0.4, 0.4), dy: rand(-0.4, 0.4), cr: rand(0.12, 0.22) },
+      { dx: rand(-0.3, 0.3), dy: rand(-0.3, 0.3), cr: rand(0.1, 0.18) }
+    ];
+    for (var k = 0; k < craters.length; k++) {
+      var cr = craters[k];
+      c.beginPath(); c.arc(cr.dx * r, cr.dy * r, cr.cr * r, 0, Math.PI * 2); c.fill();
+    }
+    return { cv: cv, size: size };
+  }
+
+  function spawnAsteroid() {
+    var r = rand(22, 52);
+    var sprite = makeAsteroidSprite(r, rand(0, Math.PI * 2));
+    asteroids.push({
+      x: rand(r, W - r), y: -r - 20, r: r,
+      vy: rand(3.2, 5.2) * speed, rot: rand(0, Math.PI * 2), vr: rand(-0.03, 0.03),
+      sprite: sprite
+    });
+  }
+
+  function jump() {
+    if (state === 'menu') { startGame(); return; }
+    if (state === 'over') { startGame(); return; }
+    if (!rocket.jumping) {
+      rocket.vy = -Math.max(15, H * 0.021);
+      rocket.jumping = true;
+      burst(rocket.x, rocket.y + 40, 6, '#ffb800');
+    }
+  }
+
+  function startGame() {
+    state = 'playing'; playing = true;
+    score = 0; speed = 1; asteroids = []; particles = [];
+    rocket.y = rocket.baseY; rocket.vy = 0; rocket.jumping = false; rocket.tilt = 0;
+    scoreEl.textContent = '0';
+    startScreen.classList.add('hidden');
+    overScreen.classList.add('hidden');
+    hud.classList.remove('hidden');
+    hint.classList.remove('hidden');
+    setTimeout(function () { hint.classList.add('hidden'); }, 2600);
+  }
+
+  function gameOver() {
+    state = 'over'; playing = false;
+    shake = 16;
+    burst(rocket.x, rocket.y, 40, '#ff5a3c');
+    burst(rocket.x, rocket.y, 26, '#ffe600');
+    burst(rocket.x, rocket.y, 18, '#ffffff');
+    if (score > best) { best = score; bestEl.textContent = 'BEST ' + best; }
+    finalScoreEl.textContent = score;
+    setTimeout(function () {
+      overScreen.classList.remove('hidden');
+      hud.classList.add('hidden');
+    }, 650);
+  }
+
+  function burst(x, y, n, color) {
+    for (var i = 0; i < n; i++) {
+      var a = rand(0, Math.PI * 2), v = rand(1, 7);
+      particles.push({ x: x, y: y, vx: Math.cos(a) * v, vy: Math.sin(a) * v - 1, r: rand(2, 6), life: 1, color: color });
+    }
+  }
+
+  // ---------- drawing ----------
+  function drawBackground() {
+    if (bgCanvas) ctx.drawImage(bgCanvas, 0, 0, W, H);
+
+    // a few twinkling stars over the static sky
+    for (var i = 0; i < 24; i++) {
+      var s = stars[(i * 7) % stars.length];
+      ctx.globalAlpha = 0.35 + 0.65 * Math.abs(Math.sin(frame * 0.02 * s.sp + s.tw));
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath(); ctx.arc(s.x, s.y, s.r + 0.6, 0, Math.PI * 2); ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+
+    // clouds
+    ctx.fillStyle = 'rgba(255,255,255,0.16)';
+    for (var c = 0; c < clouds.length; c++) {
+      var cl = clouds[c];
+      ctx.beginPath();
+      ctx.ellipse(cl.x, cl.y, 70 * cl.s, 20 * cl.s, 0, 0, Math.PI * 2);
+      ctx.ellipse(cl.x + 40 * cl.s, cl.y + 8, 46 * cl.s, 15 * cl.s, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  function drawRocket() {
+    var x = rocket.x, y = rocket.y;
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.rotate(rocket.tilt);
+    // flame
+    rocket.flame += 0.35;
+    var fl = 26 + Math.sin(rocket.flame) * 10 + (rocket.jumping ? 14 : 0);
+    var fg = ctx.createLinearGradient(0, 34, 0, 34 + fl);
+    fg.addColorStop(0, '#ffe600'); fg.addColorStop(0.5, '#ff7a18'); fg.addColorStop(1, 'rgba(255,46,136,0)');
+    ctx.fillStyle = fg;
+    ctx.beginPath();
+    ctx.moveTo(-13, 34); ctx.quadraticCurveTo(0, 34 + fl, 13, 34); ctx.closePath(); ctx.fill();
+    // fins
+    ctx.fillStyle = '#ff2e88';
+    ctx.beginPath(); ctx.moveTo(-24, 18); ctx.lineTo(-40, 42); ctx.lineTo(-24, 40); ctx.closePath(); ctx.fill();
+    ctx.beginPath(); ctx.moveTo(24, 18); ctx.lineTo(40, 42); ctx.lineTo(24, 40); ctx.closePath(); ctx.fill();
+    // body
+    var bg = ctx.createLinearGradient(-24, 0, 24, 0);
+    bg.addColorStop(0, '#e8f4ff'); bg.addColorStop(0.5, '#ffffff'); bg.addColorStop(1, '#b9d9ff');
+    ctx.fillStyle = bg;
+    ctx.beginPath();
+    ctx.moveTo(0, -42);
+    ctx.quadraticCurveTo(24, -18, 24, 8);
+    ctx.lineTo(24, 34); ctx.lineTo(-24, 34); ctx.lineTo(-24, 8);
+    ctx.quadraticCurveTo(-24, -18, 0, -42);
+    ctx.closePath(); ctx.fill();
+    ctx.strokeStyle = '#7df9ff'; ctx.lineWidth = 2; ctx.stroke();
+    // window
+    ctx.fillStyle = '#00c2ff';
+    ctx.beginPath(); ctx.arc(0, -6, 11, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = 'rgba(255,255,255,0.85)';
+    ctx.beginPath(); ctx.arc(-4, -10, 4, 0, Math.PI * 2); ctx.fill();
+    ctx.restore();
+  }
+
+  function drawAsteroid(a) {
+    ctx.save();
+    ctx.translate(a.x, a.y);
+    ctx.rotate(a.rot);
+    var s = a.sprite.size;
+    ctx.drawImage(a.sprite.cv, -s / 2, -s / 2, s, s);
+    ctx.restore();
+  }
+
+  function drawParticles() {
+    for (var i = 0; i < particles.length; i++) {
+      var p = particles[i];
+      ctx.globalAlpha = Math.max(0, p.life);
+      ctx.fillStyle = p.color;
+      ctx.beginPath(); ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2); ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  // ---------- loop ----------
+  var lastSpawn = 0;
+  function update() {
+    frame++;
+    if (shake > 0) shake *= 0.88;
+
+    for (var c = 0; c < clouds.length; c++) {
+      clouds[c].x += clouds[c].v;
+      if (clouds[c].x - 120 > W) clouds[c].x = -120;
+    }
+
+    if (playing) {
+      // rocket physics
+      if (rocket.jumping) {
+        rocket.vy += 0.75;
+        rocket.y += rocket.vy;
+        rocket.tilt = Math.max(-0.18, Math.min(0.18, rocket.vy * 0.008));
+        if (rocket.y >= rocket.baseY) {
+          rocket.y = rocket.baseY; rocket.jumping = false; rocket.vy = 0; rocket.tilt = 0;
+          burst(rocket.x, rocket.y + 40, 5, '#ffffff');
+        }
+      } else {
+        rocket.y = rocket.baseY + Math.sin(frame * 0.08) * 4;
+      }
+
+      // spawn
+      var interval = Math.max(34, 62 - score * 1.4);
+      if (frame - lastSpawn > interval) { spawnAsteroid(); lastSpawn = frame; }
+
+      // asteroids
+      for (var i = asteroids.length - 1; i >= 0; i--) {
+        var a = asteroids[i];
+        a.y += a.vy; a.rot += a.vr;
+        // collision (circle vs rocket ellipse approx)
+        var dx = a.x - rocket.x, dy = a.y - rocket.y;
+        var dist = Math.sqrt(dx * dx + dy * dy);
+        if (dist < a.r + 30) { gameOver(); return; }
+        if (a.y - a.r > H) {
+          asteroids.splice(i, 1);
+          score++;
+          scoreEl.textContent = score;
+          speed = 1 + score * 0.022;
+          if (score % 10 === 0) burst(rocket.x, rocket.y - 60, 14, '#ffe600');
+        }
+      }
+    }
+
+    // particles
+    for (var p = particles.length - 1; p >= 0; p--) {
+      var pt = particles[p];
+      pt.x += pt.vx; pt.y += pt.vy; pt.vy += 0.12; pt.life -= 0.03;
+      if (pt.life <= 0) particles.splice(p, 1);
+    }
+  }
+
+  function render() {
+    ctx.save();
+    if (shake > 0.5) ctx.translate(rand(-shake, shake), rand(-shake, shake));
+    drawBackground();
+    for (var i = 0; i < asteroids.length; i++) drawAsteroid(asteroids[i]);
+    if (state !== 'over') drawRocket();
+    drawParticles();
+    ctx.restore();
+  }
+
+  function loop() {
+    update();
+    render();
+    requestAnimationFrame(loop);
+  }
+
+  // ---------- input: ONE button, keyboard + touch ----------
+  function onPress(e) {
+    if (e) e.preventDefault();
+    jump();
+  }
+  document.addEventListener('pointerdown', onPress);
+  document.addEventListener('keydown', function (e) {
+    if (e.code === 'Space' || e.code === 'ArrowUp' || e.code === 'KeyW') { e.preventDefault(); jump(); }
+  });
+  document.getElementById('bigBtn').addEventListener('click', function (e) { e.stopPropagation(); startGame(); });
+  document.getElementById('bigBtn2').addEventListener('click', function (e) { e.stopPropagation(); startGame(); });
+
+  // tiny debug/testing handle (read-only game state)
+  window.RocketDodger = {
+    get state() { return state; },
+    get score() { return score; },
+    get rocket() { return { x: rocket.x, y: rocket.y, jumping: rocket.jumping }; },
+    get asteroids() { return asteroids.map(function (a) { return { x: a.x, y: a.y, r: a.r, vy: a.vy }; }); }
+  };
+
+  window.addEventListener('resize', resize);
+  resize();
+  loop();
+})();
+</script>
+</body>
+</html>
